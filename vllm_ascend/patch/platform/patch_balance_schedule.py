@@ -124,7 +124,24 @@ class BalanceScheduler(KVDeliveryScheduler):
         self._use_consumer_partial_group_hits = not bool(
             kv_transfer_config is not None and kv_transfer_config.is_kv_producer
         )
-        short_request_first_config = init_ascend_config(vllm_config).scheduler_config.short_request_first_config
+        extensions = init_ascend_config(vllm_config).scheduler_config
+        pd_config = getattr(extensions, "pd_queue_config", None)
+        if pd_config is not None and pd_config.enabled is True:
+            from vllm_ascend.core.pd_queue import DecodeWindow, PrefillWindow
+
+            if kv_transfer_config.kv_role == "kv_producer":
+                self._pd_prefill = PrefillWindow(pd_config)
+            else:
+                self._pd_decode = DecodeWindow(pd_config)
+            logger.info(
+                "PDQueue enabled role=%s scheduler=%s max_num_seqs=%d token_budget=%d config=%s",
+                kv_transfer_config.kv_role,
+                type(self).__name__,
+                self.max_num_running_reqs,
+                self.max_num_scheduled_tokens,
+                pd_config,
+            )
+        short_request_first_config = extensions.short_request_first_config
         if short_request_first_config.enabled:
             from vllm_ascend.core.short_request_first_scheduler import install_short_request_first_waiting_queue
 

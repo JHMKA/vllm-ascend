@@ -559,6 +559,19 @@ class RecomputeScheduler(Scheduler):
                         step_skipped_waiting.prepend_request(request)
                         continue
 
+                    if (
+                        load_kv_async
+                        and self._pd_decode is not None
+                        and self._pd_decode.should_defer(self, request, num_running)
+                    ):
+                        if request_queue is self.skipped_waiting:
+                            # A grammar/LoRA waiter can become a new async load.
+                            # Keep scanning for completed transfers behind it.
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
+                        break
+
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats is not None:
                         assert num_computed_tokens <= request.num_prompt_tokens

@@ -84,6 +84,8 @@ class AscendConfig:
             additional_config,
             balance_env_value=ascend_envs.VLLM_ASCEND_BALANCE_SCHEDULING,
         )
+        if self.scheduler_config.pd_queue_config is not None:
+            self.scheduler_config.pd_queue_config.validate_runtime(vllm_config, self.scheduler_config)
         if self.scheduler_config.profiling_chunk_config.enabled:
             max_batched = vllm_config.scheduler_config.max_num_batched_tokens
             if max_batched < self.scheduler_config.profiling_chunk_config.min_chunk:
@@ -962,6 +964,12 @@ class SchedulerConfig:
             raise ValueError(
                 f"additional_config.scheduler_config must be a dict, got {type(scheduler_config).__name__}."
             )
+        self.pd_queue_config = None
+        if "pd_queue_config" in scheduler_config:
+            # Avoid importing V1 request types on unrelated initialization paths.
+            from vllm_ascend.core.pd_queue import PDQueueConfig
+
+            self.pd_queue_config = PDQueueConfig.parse(scheduler_config["pd_queue_config"])
         self.enable_balance_scheduling = self._get_config_value(
             scheduler_config,
             additional_config,

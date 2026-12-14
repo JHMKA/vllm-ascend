@@ -250,8 +250,40 @@ def test_48245_output_update_keeps_stale_checks_in_original_flow():
     assert [source.index(marker) for marker in markers] == sorted(source.index(marker) for marker in markers)
 
 
+# Match complete guarded blocks, including control flow, rather than ignoring
+# arbitrary changes to the admission loop. Both must disappear when disabled.
+_PD_GUARDS = [
+    ast.dump(node)
+    for node in ast.parse(
+        """
+if self._pd_prefill is not None and request_queue is self.waiting and self._pd_prefill.prepare(
+    request_queue, token_budget, self.scheduler_config.long_prefill_token_threshold,
+    batch_started=bool(num_scheduled_tokens),
+):
+    break
+if load_kv_async and self._pd_decode is not None and self._pd_decode.should_defer(self, request, num_running):
+    if request_queue is self.skipped_waiting:
+        request_queue.pop_request()
+        step_skipped_waiting.prepend_request(request)
+        continue
+    break
+"""
+    ).body
+]
+
+
+def test_pd_guards_are_unique_and_run_before_peek_and_allocation():
+    source = textwrap.dedent(inspect.getsource(backport.KVDeliveryScheduler.schedule))
+    tree = ast.parse(source)
+    guards = [ast.dump(n) for n in ast.walk(tree) if isinstance(n, ast.If) and "_pd_" in ast.unparse(n.test)]
+    assert guards == _PD_GUARDS
+    assert source.index("self._pd_prefill.prepare") < source.index("request = request_queue.peek_request()")
+    assert source.index("get_num_new_matched_tokens") < source.index("self._pd_decode.should_defer")
+    assert source.index("self._pd_decode.should_defer") < source.index("delay_cache_blocks=load_kv_async")
+
+
 def _kv_schedule_body_ast(source: str) -> str:
-    """Strip only the two PR scheduler deltas from a schedule body."""
+    """Strip the two PR deltas and the two exact opt-in PD guards."""
     tree = ast.parse(textwrap.dedent(source))
     func = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "schedule")
 
@@ -263,6 +295,8 @@ def _kv_schedule_body_ast(source: str) -> str:
             return node
 
         def visit_If(self, node: ast.If):  # noqa: N802
+            if "_pd_" in ast.unparse(node.test) and ast.dump(node) in _PD_GUARDS:
+                return None
             if "num_stale_output_tokens" in ast.dump(node.test) and "drop_stale_output" in ast.dump(node.test):
                 return None
             return self.generic_visit(node)

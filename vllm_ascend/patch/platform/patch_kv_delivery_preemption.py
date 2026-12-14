@@ -3,8 +3,9 @@
 
 This module owns the vLLM #48245/#50297 scheduler changes independently of
 Ascend balance scheduling. ``KVDeliveryScheduler.schedule`` is copied from the
-vLLM ``v0.26.0`` tag and carries only the two scheduler deltas from those PRs:
-stale-output admission and reliable-delivery pressure preemption. Balance
+vLLM ``v0.26.0`` tag with two scheduler deltas from those PRs:
+stale-output admission and reliable-delivery pressure preemption. Two optional
+PD queue hooks run before the ordinary peek and before async KV admission. Balance
 admission is intentionally not handled here. The request/connector contracts
 and every scheduler method changed by those PRs live here as well.
 """
@@ -56,6 +57,10 @@ def _best_effort_cache_requires_kv_delivery(_: KVConnectorBase_V1) -> bool:
 
 
 class KVDeliveryScheduler(Scheduler):
+    # Installed by BalanceScheduler only for explicitly enabled 1P1D roles.
+    _pd_prefill = None
+    _pd_decode = None
+
     def __init__(
         self,
         vllm_config,
@@ -325,6 +330,18 @@ class KVDeliveryScheduler(Scheduler):
                 request_queue = self._select_waiting_queue_for_scheduling()
                 assert request_queue is not None
 
+                if (
+                    self._pd_prefill is not None
+                    and request_queue is self.waiting
+                    and self._pd_prefill.prepare(
+                        request_queue,
+                        token_budget,
+                        self.scheduler_config.long_prefill_token_threshold,
+                        batch_started=bool(num_scheduled_tokens),
+                    )
+                ):
+                    break
+
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
@@ -446,6 +463,19 @@ class KVDeliveryScheduler(Scheduler):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
+
+                    if (
+                        load_kv_async
+                        and self._pd_decode is not None
+                        and self._pd_decode.should_defer(self, request, num_running)
+                    ):
+                        if request_queue is self.skipped_waiting:
+                            # A grammar/LoRA waiter can become a new async load.
+                            # Keep scanning for completed transfers behind it.
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
+                        break
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats is not None and request.num_preemptions <= 0:
